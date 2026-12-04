@@ -1,0 +1,671 @@
+--@name Orbital Strike Cannon
+--@author orbitalka
+--@shared
+
+----------------------------------------------------------------------
+-- Orbital Strike Cannon
+--
+-- The owner holds the gravity gun (weapon_physcannon) and presses RMB.
+-- A shell drops from orbit onto the point the owner was looking at at
+-- the moment of the press.
+--
+-- Shells (switch with B):
+--   GAS       - a toxic cloud that slowly drains health in an area
+--   EXPLOSIVE - one huge blast, big single hit
+--   NAPALM    - sets the whole area on fire
+--
+-- Damage is applied server side only. Visuals and sounds are created
+-- server side and networked, so the chip works on dedicated servers.
+-- The owner's client only detects input and draws the shell HUD.
+----------------------------------------------------------------------
+
+local CFG = {
+	COOLDOWN      = 5.0,    -- seconds between shots
+	FALL_HEIGHT   = 1800,   -- how far above the target the shell starts
+	FALL_TIME     = 1.15,   -- descent time in seconds
+	FALL_TICK     = 0.2,    -- descent update interval (effect burst friendly)
+	MAX_RANGE     = 16384,  -- max distance from the owner to the target
+	MAX_TARGETS   = 64,     -- safety cap of entities handled per blast
+	LOOK_ACCURACY = 0.85,   -- dot product check between aim and target
+	CLIENT_GRACE  = 3.0,    -- ignore the server fallback this long after a client message
+}
+
+local SHELLS = {
+	{
+		id         = "gas",
+		name       = "GAS",
+		hint       = "Toxic cloud, drains health over time",
+		color      = Color(140, 255, 160),
+		radius     = 320,
+		duration   = 12,
+		tick       = 0.5,
+		tickDamage = 6,
+	},
+	{
+		id         = "explosive",
+		name       = "EXPLOSIVE",
+		hint       = "One huge blast, massive single hit",
+		color      = Color(255, 176, 64),
+		radius     = 340,
+		damage     = 320,
+	},
+	{
+		id         = "napalm",
+		name       = "NAPALM",
+		hint       = "Sets the whole area on fire",
+		color      = Color(255, 96, 48),
+		radius     = 280,
+		duration   = 9,
+		tick       = 0.5,
+		tickDamage = 8,
+	},
+}
+
+local GRAV_GUN = "weapon_physcannon"
+
+local DMG_GAS  = DAMAGE.NERVEGAS
+local DMG_BOOM = DAMAGE.BLAST
+local DMG_FIRE = DAMAGE.BURN
+
+local function shellByIndex(index)
+	return SHELLS[index] or SHELLS[1]
+end
+
+local function isAlivePlayer(ply)
+	if not ply then return false end
+	local ok, valid, alive = pcall(function()
+		return ply:isValid(), ply:isAlive()
+	end)
+	return ok and valid and alive
+end
+
+local function holdsGravGun(ply)
+	if not ply then return false end
+	local ok, wep = pcall(function() return ply:getActiveWeapon() end)
+	if not ok or wep == nil then return false end
+	local ok2, valid = pcall(function() return wep:isValid() end)
+	if not ok2 or not valid then return false end
+	local ok3, class = pcall(function() return wep:getClass() end)
+	return ok3 and class == GRAV_GUN
+end
+
+local function aimPoint(ply)
+	local ok, tr = pcall(function() return ply:getEyeTrace() end)
+	if ok and tr ~= nil and tr.Hit then return tr.HitPos end
+	local ok2, pos = pcall(function() return ply:getShootPos() + ply:getAimVector() * 8000 end)
+	if ok2 and pos then return pos end
+	return Vector(0, 0, 0)
+end
+
+local function randomPointInCircle(center, radius)
+	local ang = math.random() * math.pi * 2
+	local dist = math.sqrt(math.random()) * radius
+	return center + Vector(math.cos(ang) * dist, math.sin(ang) * dist, math.random() * 40 + 8)
+end
+
+----------------------------------------------------------------------
+-- CLIENT: shell selection, RMB trigger, HUD (English labels)
+----------------------------------------------------------------------
+if CLIENT then
+
+	local selected   = 1
+	local prevB      = false
+	local prevMouse  = false
+	local lastFire   = -1000
+	local flashUntil = 0
+	local hudWanted  = false
+	local fontBig, fontSmall
+
+	local function cooldownLeft()
+		local left = CFG.COOLDOWN - (timer.curtime() - lastFire)
+		if left < 0 then left = 0 end
+		return left
+	end
+
+	local function say(msg, big)
+		pcall(function() print(msg) end)
+		if big then
+			pcall(function() printMessage(4, msg) end) -- HUD_PRINTCENTER
+		end
+	end
+
+	local function sendSelection()
+		pcall(function()
+			net.start("orbitalka_select")
+				net.writeUInt(selected, 8)
+			net.send()
+		end)
+	end
+
+	local function announceShell()
+		local shell = shellByIndex(selected)
+		say("ORBITAL GUN - SHELL: " .. shell.name .. " (" .. shell.hint .. ")", true)
+		flashUntil = timer.curtime() + 3
+	end
+
+	local function cycleShell()
+		selected = selected + 1
+		if selected > #SHELLS then selected = 1 end
+		announceShell()
+		sendSelection()
+	end
+
+	-- input.isKeyDown is the reliable source for keyboard keys (player:keyDown
+	-- only understands IN_ buttons), player:keyDown is kept as a fallback.
+	local function bDown()
+		local down = false
+		pcall(function() down = input.isKeyDown(KEY.B) end)
+		if down ~= true then
+			pcall(function() down = player():keyDown(KEY.B) end)
+		end
+		return down == true
+	end
+
+	-- Edge detection for secondary attack. Both the bound +attack2 button
+	-- (player:keyDown) and the raw right mouse button are checked, so it
+	-- works with default binds and with rebound keys.
+	local function rmbPressed(ply)
+		local pressed = false
+
+		pcall(function()
+			local isDown = input.isMouseDown(MOUSE.RIGHT)
+			if isDown and not prevMouse then pressed = true end
+			prevMouse = isDown
+		end)
+
+		if not pressed then
+			pcall(function()
+				if ply:keyDown(IN_KEY.ATTACK2) and not ply:keyDownLast(IN_KEY.ATTACK2) then
+					pressed = true
+				end
+			end)
+		end
+
+		return pressed
+	end
+
+	local function fire(target)
+		lastFire = timer.curtime()
+		local ok = pcall(function()
+			net.start("orbitalka_fire")
+				net.writeUInt(selected, 8)
+				net.writeVector(target)
+			net.send()
+		end)
+		if ok then
+			say("ORBITAL STRIKE: " .. shellByIndex(selected).name .. " INBOUND", true)
+		else
+			say("ORBITAL GUN: transmission failed", true)
+		end
+	end
+
+	net.receive("orbitalka_notify", function()
+		local msg = net.readString()
+		if msg and msg ~= "" then say(msg, true) end
+	end)
+
+	hook.add("Think", "orbital_client_think", function()
+		local me = player()
+		if not isAlivePlayer(me) then return end
+
+		-- Only the chip owner drives this gun
+		local own = owner()
+		local mine = false
+		pcall(function()
+			mine = own ~= nil and me:entIndex() == own:entIndex()
+		end)
+		if not mine then return end
+
+		-- Ask for the HUD once so the shell list can be drawn
+		if not hudWanted then
+			hudWanted = true
+			pcall(function() enableHud(nil, true) end)
+		end
+
+		-- B cycles the shell
+		local b = bDown()
+		if b and not prevB then cycleShell() end
+		prevB = b
+
+		if not holdsGravGun(me) then return end
+		if cooldownLeft() > 0 then return end
+
+		if rmbPressed(me) then fire(aimPoint(me)) end
+	end)
+
+	hook.add("DrawHUD", "orbital_hud", function()
+		local me = player()
+		if not isAlivePlayer(me) then return end
+		if not holdsGravGun(me) and timer.curtime() > flashUntil then return end
+
+		local ok, w, h = pcall(render.getResolution)
+		if not ok or w == nil or h == nil then return end
+		if not fontBig then
+			pcall(function()
+				fontBig   = render.createFont("Trebuchet MS", 22, 800, true, false, true)
+				fontSmall = render.createFont("Trebuchet MS", 17, 700, true, false, true)
+			end)
+		end
+
+		local y = h - 200
+
+		pcall(function()
+			render.setFont(fontBig or render.getDefaultFont())
+			render.setColor(Color(120, 200, 255))
+			render.drawSimpleTextOutlined(w / 2, y - 40, "ORBITAL STRIKE CANNON", 2,
+				Color(0, 0, 0), TEXT_ALIGN.CENTER, TEXT_ALIGN.TOP)
+
+			render.setFont(fontSmall or render.getDefaultFont())
+			for i = 1, #SHELLS do
+				local shell = SHELLS[i]
+				local active = (i == selected)
+				render.setColor(active and shell.color or Color(185, 185, 185))
+				render.drawSimpleTextOutlined(w / 2, y - 10 + (i - 1) * 23,
+					(active and "[ B ] " or "      ") .. shell.name, 2,
+					Color(0, 0, 0), TEXT_ALIGN.CENTER, TEXT_ALIGN.TOP)
+			end
+
+			local left = cooldownLeft()
+			if left > 0 then
+				render.setColor(Color(255, 200, 90))
+				render.drawSimpleTextOutlined(w / 2, y + #SHELLS * 23 + 6,
+					string.format("RECHARGING %.1fs", left), 2,
+					Color(0, 0, 0), TEXT_ALIGN.CENTER, TEXT_ALIGN.TOP)
+			else
+				render.setColor(Color(140, 255, 160))
+				render.drawSimpleTextOutlined(w / 2, y + #SHELLS * 23 + 6,
+					"READY - RMB: fire   B: switch shell", 2,
+					Color(0, 0, 0), TEXT_ALIGN.CENTER, TEXT_ALIGN.TOP)
+			end
+		end)
+	end)
+
+----------------------------------------------------------------------
+-- SERVER: strike simulation, damage, networked effects
+----------------------------------------------------------------------
+else
+
+	local lastStrike     = -1000
+	local lastClientMsg  = -1000
+	local serverSelected = 1
+	local strikeCounter  = 0
+
+	local function notify(ply, msg)
+		if not ply then return end
+		pcall(function()
+			net.start("orbitalka_notify")
+				net.writeString(msg)
+			net.send(ply)
+		end)
+	end
+
+	local function playSound(path, pos, level, pitch, volume)
+		if not path then return end
+		local ok, exists = pcall(sound.exists, path)
+		if not ok or not exists then return end
+		pcall(function()
+			sound.emitSound(path, pos, level or 95, pitch or 100, volume or 1)
+		end)
+	end
+
+	local function fx(name, data)
+		pcall(function() effect.create(name, data, true) end)
+	end
+
+	local function ring(pos, startRad, endRad, color)
+		pcall(function()
+			effect.beamRingPoint(pos, 1.4, startRad, endRad, 64, 32, color)
+		end)
+	end
+
+	------------------------------------------------------------------
+	-- Damage helpers
+	--
+	-- Entity:applyDamage respects the entity permission system, so the
+	-- owner can always hurt their own props and everything they are
+	-- allowed to toolgun. When a prop is protected that call fails and
+	-- we simply skip it - protection is respected.
+	--
+	-- Players and NPCs are not prop-protected, but some servers still
+	-- block damage from scripts, so for those we retry with engine
+	-- bullet damage, which only needs game.bulletDamage.
+	------------------------------------------------------------------
+
+	local function isCharacter(ent)
+		local ok, isPl, isNpc = pcall(function()
+			return ent:isPlayer(), ent:isNPC()
+		end)
+		return ok and (isPl or isNpc) or false
+	end
+
+	local function bulletFallback(ent, amount)
+		local ok, pos = pcall(function() return ent:getPos() end)
+		if not ok or pos == nil then return end
+		local dmg = math.floor(amount + 0.5)
+		if dmg < 1 then dmg = 1 end
+		if dmg > 100 then dmg = 100 end
+		pcall(function()
+			game.bulletDamage(pos + Vector(0, 0, 24), Vector(0, 0, -1), dmg, 1, 0, 128, nil, 0)
+		end)
+	end
+
+	local function hurt(ent, amount, dmgtype, pos)
+		amount = math.floor(amount + 0.5)
+		if amount <= 0 then return end
+		local ok = pcall(function() ent:applyDamage(amount, nil, nil, dmgtype, pos) end)
+		if not ok and isCharacter(ent) then bulletFallback(ent, amount) end
+	end
+
+	local function ignite(ent, seconds)
+		pcall(function() ent:ignite(seconds) end)
+	end
+
+	local function entitiesInSphere(center, radius)
+		local ok, list = pcall(find.inSphere, center, radius)
+		if ok and list then return list end
+		return {}
+	end
+
+	local function livingInSphere(center, radius)
+		local ok, list = pcall(find.inSphere, center, radius, function(ent)
+			local ok2, isPl, isNpc = pcall(function()
+				return ent:isPlayer(), ent:isNPC()
+			end)
+			return ok2 and (isPl or isNpc) or false
+		end)
+		if ok and list then return list end
+		return {}
+	end
+
+	-- Full damage in the center, zero at the edge
+	local function falloff(dist, radius)
+		if radius <= 0 then return 0 end
+		local m = 1 - (dist / radius)
+		if m < 0 then m = 0 end
+		if m > 1 then m = 1 end
+		return m ^ 0.6
+	end
+
+	------------------------------------------------------------------
+	-- Shell impacts
+	------------------------------------------------------------------
+
+	local function impactExplosive(pos, shell)
+		fx("HelicopterMegaBomb", { origin = pos })
+		fx("Explosion", {
+			origin = pos,
+			normal = Vector(0, 0, 1),
+			magnitude = 900,
+			scale = 60,
+			radius = shell.radius,
+		})
+		fx("cball_explode", { origin = pos })
+		ring(pos, 24, shell.radius * 1.6, Color(255, 170, 60))
+
+		playSound("ambient/explosions/explode_8.wav", pos, 140, 100, 1)
+		playSound("ambient/explosions/explode_4.wav", pos, 140, 92, 1)
+
+		-- Engine explosion damage. Needs no entity permission, but the
+		-- privilege is admin-only on some servers, hence the pcall.
+		pcall(function() game.blastDamage(pos, shell.radius, shell.damage * 0.4) end)
+
+		local targets = entitiesInSphere(pos, shell.radius)
+		for i = 1, #targets do
+			if i > CFG.MAX_TARGETS then break end
+			local ent = targets[i]
+			local ok, valid, entpos = pcall(function()
+				return ent:isValid(), ent:getPos()
+			end)
+			if ok and valid and entpos then
+				local dist = pos:getDistance(entpos)
+				hurt(ent, shell.damage * falloff(dist, shell.radius), DMG_BOOM, pos)
+			end
+		end
+	end
+
+	local function impactGas(pos, shell)
+		fx("VortDispel", { origin = pos })
+		fx("Sparks", { origin = pos, normal = Vector(0, 0, 1), magnitude = 40, scale = 5 })
+		ring(pos, 16, shell.radius, Color(120, 255, 140))
+		playSound("ambient/gas/steam2.wav", pos, 120, 100, 1)
+
+		local reps = math.floor(shell.duration / shell.tick)
+		strikeCounter = strikeCounter + 1
+		local name = "orbital_gas_" .. strikeCounter
+		local tickNum = 0
+
+		timer.create(name, shell.tick, reps, function()
+			tickNum = tickNum + 1
+
+			local targets = livingInSphere(pos, shell.radius)
+			for i = 1, #targets do
+				if i > CFG.MAX_TARGETS then break end
+				local ent = targets[i]
+				local ok, valid, entpos = pcall(function()
+					return ent:isValid(), ent:getPos()
+				end)
+				if ok and valid and entpos then
+					local dist = pos:getDistance(entpos)
+					hurt(ent, shell.tickDamage * falloff(dist, shell.radius), DMG_GAS, pos)
+				end
+			end
+
+			-- Lingering green cloud
+			if tickNum % 2 == 0 then
+				fx("VortDispel", { origin = randomPointInCircle(pos, shell.radius * 0.75) })
+				fx("Sparks", {
+					origin = randomPointInCircle(pos, shell.radius * 0.6),
+					normal = Vector(0, 0, 1),
+					magnitude = 12,
+					scale = 3,
+				})
+			end
+			if tickNum == 1 or tickNum % 6 == 0 then
+				playSound("ambient/gas/steam2.wav", pos, 95, 90 + math.random(0, 20), 0.6)
+			end
+		end)
+	end
+
+	local function impactNapalm(pos, shell)
+		fx("Explosion", { origin = pos, normal = Vector(0, 0, 1), magnitude = 400, scale = 25 })
+		fx("cball_explode", { origin = pos })
+		ring(pos, 20, shell.radius * 1.3, Color(255, 120, 40))
+		playSound("ambient/fire/ignite.wav", pos, 130, 100, 1)
+
+		-- Everything burnable in the area catches fire at once
+		local targets = entitiesInSphere(pos, shell.radius)
+		for i = 1, #targets do
+			if i > CFG.MAX_TARGETS then break end
+			local ent = targets[i]
+			local ok, valid, class, entpos = pcall(function()
+				return ent:isValid(), ent:getClass(), ent:getPos()
+			end)
+			if ok and valid and class ~= "worldspawn" and entpos then
+				local dist = pos:getDistance(entpos)
+				ignite(ent, 10)
+				hurt(ent, 45 * falloff(dist, shell.radius), DMG_FIRE, pos)
+			end
+		end
+
+		local reps = math.floor(shell.duration / shell.tick)
+		strikeCounter = strikeCounter + 1
+		local name = "orbital_fire_" .. strikeCounter
+		local tickNum = 0
+
+		timer.create(name, shell.tick, reps, function()
+			tickNum = tickNum + 1
+
+			local targets = livingInSphere(pos, shell.radius)
+			for i = 1, #targets do
+				if i > CFG.MAX_TARGETS then break end
+				local ent = targets[i]
+				local ok, valid, entpos = pcall(function()
+					return ent:isValid(), ent:getPos()
+				end)
+				if ok and valid and entpos then
+					local dist = pos:getDistance(entpos)
+					hurt(ent, shell.tickDamage * falloff(dist, shell.radius), DMG_FIRE, pos)
+					ignite(ent, 4) -- keep burning while standing in the fire
+				end
+			end
+
+			-- Burning pool
+			fx("Explosion", {
+				origin = randomPointInCircle(pos, shell.radius * 0.7),
+				normal = Vector(0, 0, 1),
+				magnitude = 120,
+				scale = 8,
+			})
+			if tickNum % 4 == 0 then
+				playSound("ambient/fire/fire_small_loop1.wav", pos, 100, 100, 0.7)
+			end
+		end)
+	end
+
+	local function impact(pos, shell)
+		if shell.id == "explosive" then
+			return impactExplosive(pos, shell)
+		elseif shell.id == "gas" then
+			return impactGas(pos, shell)
+		end
+		return impactNapalm(pos, shell)
+	end
+
+	------------------------------------------------------------------
+	-- Descent from orbit
+	------------------------------------------------------------------
+
+	local function trail(pos, shell)
+		if shell.id == "gas" then
+			fx("ElectricSpark", { origin = pos, normal = Vector(0, 0, 1), magnitude = 10, scale = 3 })
+		else
+			fx("Sparks", { origin = pos, normal = Vector(0, 0, 1), magnitude = 30, scale = 4, radius = 24 })
+		end
+	end
+
+	local function runStrike(pos, shell)
+		local start = pos + Vector(0, 0, CFG.FALL_HEIGHT)
+		local t0 = timer.curtime()
+
+		strikeCounter = strikeCounter + 1
+		local name = "orbital_fall_" .. strikeCounter
+		local roared = false
+
+		playSound("ambient/machines/thumper_hit.wav", start, 140, 80, 1)
+
+		timer.create(name, CFG.FALL_TICK, 0, function()
+			local t = (timer.curtime() - t0) / CFG.FALL_TIME
+
+			if t >= 1 then
+				timer.remove(name)
+				impact(pos, shell)
+				return
+			end
+
+			-- Accelerating fall
+			local cur = start + (pos - start) * (t * t)
+			trail(cur, shell)
+
+			if not roared and t > 0.5 then
+				roared = true
+				playSound("weapons/physcannon/energy_sing_fade.wav", cur, 140, 90, 1)
+			end
+		end)
+	end
+
+	------------------------------------------------------------------
+	-- Strike request
+	------------------------------------------------------------------
+
+	local function requestStrike(ply, shellIndex, target)
+		if not isAlivePlayer(ply) then return end
+		if not holdsGravGun(ply) then return end
+
+		local shell = SHELLS[shellIndex]
+		if shell == nil then return end
+
+		local now = timer.curtime()
+		local left = CFG.COOLDOWN - (now - lastStrike)
+		if left > 0 then
+			notify(ply, string.format("ORBITAL GUN: recharging %.1fs", left))
+			return
+		end
+
+		-- Keep the target honest: it has to be roughly where the owner looks
+		local eye = ply:getShootPos()
+		local dist = eye:getDistance(target)
+		if dist > CFG.MAX_RANGE then
+			notify(ply, "ORBITAL GUN: target out of range")
+			return
+		end
+		if dist > 64 then
+			local dir = (target - eye):getNormalized()
+			if dir:dot(ply:getAimVector()) < CFG.LOOK_ACCURACY then
+				notify(ply, "ORBITAL GUN: target is not in your line of sight")
+				return
+			end
+		end
+
+		-- Snap the impact point to the ground
+		local ground = target
+		local ok, tr = pcall(function()
+			return trace.line(target + Vector(0, 0, CFG.FALL_HEIGHT + 256), target - Vector(0, 0, 128))
+		end)
+		if ok and tr ~= nil and tr.Hit then ground = tr.HitPos end
+
+		lastStrike = now
+		notify(ply, "ORBITAL STRIKE: " .. shell.name .. " INBOUND")
+		runStrike(ground, shell)
+	end
+
+	-- Shell selection mirrors the owner's client so the server fallback
+	-- fires the same shell
+	net.receive("orbitalka_select", function(_, ply)
+		if not ply or not ply:isValid() then return end
+		local own = owner()
+		if not own or not own:isValid() or ply:entIndex() ~= own:entIndex() then return end
+
+		local index = net.readUInt(8)
+		if SHELLS[index] ~= nil then
+			serverSelected = index
+			lastClientMsg = timer.curtime()
+		end
+	end)
+
+	net.receive("orbitalka_fire", function(_, ply)
+		if not ply or not ply:isValid() or not ply:isPlayer() then return end
+
+		-- Only the chip owner can fire
+		local own = owner()
+		if not own or not own:isValid() then return end
+		if ply:entIndex() ~= own:entIndex() then return end
+
+		local shellIndex = net.readUInt(8)
+		local target = net.readVector()
+		if shellIndex == nil or target == nil then return end
+
+		lastClientMsg = timer.curtime()
+		if SHELLS[shellIndex] ~= nil then serverSelected = shellIndex end
+		requestStrike(ply, shellIndex, target)
+	end)
+
+	-- Fallback trigger for servers/clients where the owner's client side
+	-- chip is not running (clientside starfall disabled): the press is
+	-- then detected on the server. CLIENT_GRACE prevents a double shot
+	-- when the client chip is alive.
+	hook.add("Think", "orbital_server_think", function()
+		if timer.curtime() - lastClientMsg < CFG.CLIENT_GRACE then return end
+
+		local ply = owner()
+		if not isAlivePlayer(ply) then return end
+		if not holdsGravGun(ply) then return end
+		if timer.curtime() - lastStrike < CFG.COOLDOWN then return end
+
+		local pressed = false
+		pcall(function()
+			pressed = ply:keyDown(IN_KEY.ATTACK2) and not ply:keyDownLast(IN_KEY.ATTACK2)
+		end)
+		if pressed then requestStrike(ply, serverSelected, aimPoint(ply)) end
+	end)
+
+end

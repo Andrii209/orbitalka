@@ -43,7 +43,6 @@ local SHELLS = {
 		tickDamage = 6,
 		beam     = Color(96, 178, 255),
 		core     = Color(220, 240, 255),
-		fireball = Color(150, 255, 190),
 	},
 	{
 		id       = "explosive",
@@ -53,7 +52,6 @@ local SHELLS = {
 		damage   = 350,
 		beam     = Color(120, 170, 255),
 		core     = Color(235, 245, 255),
-		fireball = Color(255, 170, 70),
 	},
 	{
 		id       = "napalm",
@@ -65,7 +63,6 @@ local SHELLS = {
 		tickDamage = 8,
 		beam     = Color(110, 160, 255),
 		core     = Color(235, 245, 255),
-		fireball = Color(255, 120, 40),
 	},
 }
 
@@ -238,7 +235,7 @@ if CLIENT then
 				puffs    = {},
 			}
 			local field = fields[#fields]
-			local count = shell.id == "napalm" and 34 or 26
+			local count = shell.id == "napalm" and 22 or 20
 			for i = 1, count do
 				field.puffs[i] = {
 					pos   = randomPointInCircle(pos, shell.radius * 0.85),
@@ -252,28 +249,55 @@ if CLIENT then
 	end)
 
 	------------------------------------------------------------------
-	-- Drawing helpers
+	-- Materials: real smoke/fire/glow textures with safe fallbacks
 	------------------------------------------------------------------
-	local glowMat
+	local matCache = {}
 
-	local function glowMaterial()
-		if glowMat == nil then
-			local ok, m = pcall(material.load, "sprites/light_glow02")
-			glowMat = (ok and m) or false
+	local function getMaterial(kind)
+		if matCache[kind] ~= nil then
+			if matCache[kind] == false then return nil end
+			return matCache[kind]
 		end
-		if glowMat == false then return nil end
-		return glowMat
+
+		local candidates
+		if kind == "smoke" then
+			candidates = { "particle/particle_smokegrenade", "particle/particle_noisesphere", "sprites/light_glow02" }
+		elseif kind == "fire" then
+			candidates = { "effects/fire_cloud1", "effects/fire_cloud2", "sprites/light_glow02" }
+		elseif kind == "beam" then
+			candidates = { "effects/blueblacklargebeam", "sprites/light_glow02" }
+		else
+			candidates = { "sprites/light_glow02", "sprites/glow01" }
+		end
+
+		for i = 1, #candidates do
+			local ok, m = pcall(material.load, candidates[i])
+			if ok and m then
+				matCache[kind] = m
+				return m
+			end
+		end
+
+		matCache[kind] = false
+		return nil
 	end
 
-	local function beamMaterial()
-		if glowMat == nil then glowMaterial() end
-		return glowMat
-	end
-
-	local function additive(on)
+	-- Additive: the lance and the flash. Alpha: smoke, gas and fire, so
+	-- their colours stay saturated instead of blowing out to white.
+	local function blendAdditive(on)
 		pcall(function()
 			if on then
 				render.overrideBlend(true, BLEND.SRC_ALPHA, BLEND.ONE, BLENDFUNC.ADD)
+			else
+				render.overrideBlend(false)
+			end
+		end)
+	end
+
+	local function blendAlpha(on)
+		pcall(function()
+			if on then
+				render.overrideBlend(true, BLEND.SRC_ALPHA, BLEND.ONE_MINUS_SRC_ALPHA, BLENDFUNC.ADD)
 			else
 				render.overrideBlend(false)
 			end
@@ -285,26 +309,17 @@ if CLIENT then
 		return Color(color.r, color.g, color.b, math.floor(a * 255))
 	end
 
-	-- Soft round puff, sprite when possible, sphere as a fallback
-	local function drawBlob(pos, size, color, alphaMul, tall)
-		local a = alphaMul or 1
-		local col = alpha(color, a)
-		local drawn = false
-
-		local mat = glowMaterial()
-		if mat then
-			drawn = pcall(function()
-				render.setMaterial(mat)
-				render.draw3DSprite(pos, size, tall and size * 1.9 or size, col)
-			end)
-		end
-
-		if not drawn then
-			pcall(function()
-				render.setColor(col)
-				render.draw3DSphere(pos, size * 0.5, 8, 8)
-			end)
-		end
+	-- A single soft texture billboard. w/h let the puff be flattened onto
+	-- the ground or stretched into a flame tongue. Spheres are never used
+	-- as a fallback: they read as white balls and ruin the look.
+	local function drawPuff(pos, w, h, color, matKind)
+		local m = getMaterial(matKind or "smoke")
+		if not m then return end
+		if w < 2 or h < 2 then return end
+		pcall(function()
+			render.setMaterial(m)
+			render.draw3DSprite(pos, w, h, color)
+		end)
 	end
 
 	-- One beam layer; falls back to thin lines if beams are unavailable
@@ -312,6 +327,8 @@ if CLIENT then
 		local col = alpha(color, a)
 
 		local ok = pcall(function()
+			local m = getMaterial("beam")
+			if m then render.setMaterial(m) end
 			render.setColor(col)
 			render.draw3DBeam(from, to, width, 0, 4)
 		end)
@@ -327,34 +344,39 @@ if CLIENT then
 		end
 	end
 
-	-- The big blue lance: a bright core, two glowing shells and a
-	-- volumetric body made of sprite blobs along the line
+	-- The blue lance: a white-hot core inside several blue glows
 	local function drawLance(from, to, width, shell, intensity)
 		if intensity <= 0.01 then return end
-		drawBeamLayer(from, to, width * 3.4, shell.beam, 0.10 * intensity)
-		drawBeamLayer(from, to, width * 1.9, shell.beam, 0.22 * intensity)
-		drawBeamLayer(from, to, width, shell.core, 0.55 * intensity)
-		drawBeamLayer(from, to, width * 0.35, Color(255, 255, 255), 0.85 * intensity)
-
-		-- Thick glowing body: sprites spread along the beam
-		local steps = 14
-		for i = 0, steps do
-			local k = i / steps
-			local p = from + (to - from) * k
-			local wobble = 1 + 0.25 * math.sin(timer.curtime() * 12 + i)
-			drawBlob(p, width * 2.6 * wobble, shell.beam, 0.14 * intensity)
-		end
+		drawBeamLayer(from, to, width * 3.2, shell.beam, 0.13 * intensity)
+		drawBeamLayer(from, to, width * 1.7, shell.beam, 0.30 * intensity)
+		drawBeamLayer(from, to, width * 0.8, shell.core, 0.75 * intensity)
+		drawBeamLayer(from, to, width * 0.22, Color(255, 255, 255), 1.00 * intensity)
 	end
 
-	local function drawRing(center, radius, color, a, steps)
+	-- Shockwave lying flat on the ground (a ring of beam segments)
+	local function groundRing(center, radius, color, a, segments)
+		segments = segments or 32
+		local col = alpha(color, a)
+		local prev = nil
+
 		pcall(function()
-			render.setColor(alpha(color, a))
-			render.draw3DWireframeSphere(center, radius, steps or 18, 8, false)
+			local m = getMaterial("beam")
+			if m then render.setMaterial(m) end
+			render.setColor(col)
+
+			for i = 0, segments do
+				local ang = (i / segments) * math.pi * 2
+				local p = center + Vector(math.cos(ang) * radius, math.sin(ang) * radius, 5)
+				if prev then
+					render.draw3DBeam(prev, p, 14, 0, 2)
+				end
+				prev = p
+			end
 		end)
 	end
 
 	------------------------------------------------------------------
-	-- Beam animation (charge -> descent -> impact flash)
+	-- Beam animation: charge -> descent -> impact
 	------------------------------------------------------------------
 	local function drawBeamFX(beam, now)
 		local t = now - beam.t0
@@ -364,107 +386,165 @@ if CLIENT then
 		if t < 0 then return true end
 
 		if t < CFG.CHARGE then
-			-- The lance opens up from the sky and hammers into the ground
+			-- The lance hammers down and narrows onto the target point
 			local k = t / CFG.CHARGE
-			local width = 26 + 74 * k
-			drawLance(sky, beam.pos, width, shell, k)
-			drawBlob(beam.pos, 90 + 120 * k, shell.fireball, 0.30 * k)
-			drawRing(beam.pos, 40 + 190 * k, shell.beam, 0.30 * k)
+			drawLance(sky, beam.pos, 18 + 62 * k, shell, k)
+			groundRing(beam.pos, 30 + 150 * k, shell.beam, 0.35 * k)
 			return true
 		end
 
 		local fallT = (t - CFG.CHARGE) / CFG.FALL_TIME
 
 		if fallT < 1 then
-			-- The shell rides the beam down
+			-- The shell slides down inside the lance
 			local headZ = CFG.FALL_HEIGHT * (1 - fallT * fallT)
 			local head = beam.pos + Vector(0, 0, headZ)
-			local tail = head + Vector(0, 0, 320 + 260 * fallT)
 
-			drawLance(sky, beam.pos, 100, shell, 0.55 + 0.45 * (1 - fallT))
-			drawBeamLayer(tail, head, 80, shell.beam, 0.35)
-			drawBlob(head, 150, shell.core, 0.85)
-			drawBlob(head, 260, shell.fireball, 0.45)
+			drawLance(sky, beam.pos, 90, shell, 0.6 + 0.4 * (1 - fallT))
+			drawBeamLayer(head, head + Vector(0, 0, 340), 40, Color(255, 255, 255), 0.9)
 			return true
 		end
 
 		local since = t - IMPACT_TIME
+		if since >= 1.4 then return false end
 
-		-- Impact flash and the beam dissolving upwards
-		if since < 1.1 then
-			local k = since / 1.1
-			local fade = 1 - k
+		local k = since / 1.4
+		local fade = 1 - k
 
-			drawLance(sky, beam.pos, 130 * (1 - k * 0.5), shell, 0.9 * fade)
+		-- The lance dissolves upwards
+		drawLance(sky, beam.pos, 120 * (1 - k * 0.6), shell, 1.0 * fade)
 
-			if shell.id == "explosive" then
-				-- The huge explosion: a white core, an orange fireball and
-				-- dozens of rolling blobs that fly outward and up
-				drawBlob(beam.pos, 520 + 900 * k, Color(255, 255, 255), 0.95 * fade)
-				drawBlob(beam.pos, 900 + 1400 * k, shell.fireball, 0.75 * fade)
+		blendAdditive(true)
 
-				for i = 1, 22 do
-					local ang = (i / 22) * math.pi * 2 + k * 0.6
-					local r = (120 + 520 * k) * (0.5 + (i % 5) * 0.12)
-					local offset = Vector(math.cos(ang) * r, math.sin(ang) * r, 60 + 260 * k * (0.4 + (i % 3) * 0.3))
-					drawBlob(beam.pos + offset, 220 + 340 * k, shell.fireball, 0.55 * fade)
-				end
-
-				for i = 1, 3 do
-					drawRing(beam.pos, 120 + (520 + i * 120) * k, shell.beam, 0.75 * fade, 22)
-				end
-			else
-				-- Small blast for the gas and napalm shells
-				drawBlob(beam.pos, 220 + 380 * k, Color(255, 240, 200), 0.9 * fade)
-				drawBlob(beam.pos, 380 + 520 * k, shell.fireball, 0.6 * fade)
-				drawRing(beam.pos, 90 + 330 * k, shell.beam, 0.6 * fade)
-			end
-			return true
+		-- White-hot flash, very short and small - not a ball hanging there
+		if since < 0.18 then
+			local fl = 1 - since / 0.18
+			drawPuff(beam.pos + Vector(0, 0, 40), 260 * fl, 260 * fl,
+				Color(255, 255, 255, math.floor(200 * fl)), "glow")
 		end
 
-		return false
+		blendAlpha(true)
+
+		if shell.id == "explosive" then
+			-- Explosion: layered fireball, rolling smoke and ground shock
+			drawPuff(beam.pos + Vector(0, 0, 90), 320 + 900 * k, 320 + 760 * k,
+				alpha(Color(255, 150, 40), 0.85 * fade), "fire")
+			drawPuff(beam.pos + Vector(0, 0, 150), 240 + 620 * k, 240 + 520 * k,
+				alpha(Color(255, 90, 15), 0.70 * fade), "fire")
+
+			for i = 1, 14 do
+				local ang = (i / 14) * math.pi * 2 + k * 0.7
+				local r = (90 + 430 * k) * (0.6 + (i % 4) * 0.16)
+				local offset = Vector(math.cos(ang) * r, math.sin(ang) * r, 40 + 340 * k * (0.3 + (i % 3) * 0.3))
+				drawPuff(beam.pos + offset, 200 + 300 * k, 200 + 300 * k,
+					alpha(Color(255, 130, 30), 0.55 * fade), "fire")
+			end
+
+			if k > 0.15 then
+				local smokeK = (k - 0.15) / 0.85
+				for i = 1, 8 do
+					local ang = (i / 8) * math.pi * 2
+					local r = 160 + 380 * smokeK
+					local offset = Vector(math.cos(ang) * r, math.sin(ang) * r, 120 + 420 * smokeK)
+					drawPuff(beam.pos + offset, 320 + 420 * smokeK, 320 + 380 * smokeK,
+						alpha(Color(70, 62, 58), 0.45 * (1 - smokeK)), "smoke")
+				end
+			end
+
+			groundRing(beam.pos, 120 + 780 * k, Color(255, 190, 110), 0.9 * fade, 40)
+			if k > 0.1 then
+				groundRing(beam.pos, 260 + 980 * k, Color(255, 140, 60), 0.55 * fade, 40)
+			end
+		else
+			-- Gas / napalm: a compact blast at the point of impact
+			drawPuff(beam.pos + Vector(0, 0, 60), 220 + 320 * k, 220 + 280 * k,
+				alpha(Color(255, 170, 70), 0.75 * fade), "fire")
+			drawPuff(beam.pos + Vector(0, 0, 100), 160 + 220 * k, 160 + 200 * k,
+				alpha(Color(255, 110, 25), 0.60 * fade), "fire")
+			groundRing(beam.pos, 80 + 380 * k, Color(255, 200, 120), 0.8 * fade, 32)
+		end
+
+		blendAlpha(false)
+		return true
 	end
 
 	------------------------------------------------------------------
-	-- Gas clouds / fire fields
+	-- Fields: green gas clouds lying on the ground, or a field of fire
 	------------------------------------------------------------------
+	local function fireTongue(base, size, phase, now, fade)
+		local flicker = 0.55 + 0.45 * math.sin(now * 7.3 + phase)
+		local lean = math.sin(now * 1.7 + phase) * size * 0.18
+
+		local x = base.x + lean
+		local y = base.y
+
+		-- Deep orange body, bright yellow core, thin tip
+		drawPuff(Vector(x, y, base.z + size * 0.35), size * 0.95, size * 1.5,
+			alpha(Color(255, 90, 15), (0.30 + 0.22 * flicker) * fade), "fire")
+		drawPuff(Vector(x, y, base.z + size * 0.75), size * 0.62, size * 1.35,
+			alpha(Color(255, 165, 45), (0.24 + 0.20 * flicker) * fade), "fire")
+		drawPuff(Vector(x, y, base.z + size * 1.15), size * 0.34, size * 1.05,
+			alpha(Color(255, 235, 150), (0.16 + 0.16 * flicker) * fade), "fire")
+
+		-- A wisp of dark smoke above the flame
+		drawPuff(Vector(x, y, base.z + size * 1.7), size * 0.75, size * 1.1,
+			alpha(Color(55, 48, 45), 0.18 * fade), "smoke")
+	end
+
+	local function gasCloud(puff, size, phase, now, t, fade)
+		-- Flat puffs hug the ground and creep outwards
+		local drift = 5 + t * 6
+		local wobble = math.sin(now * 0.7 + phase)
+
+		local pos = Vector(
+			puff.pos.x + puff.dir.x * drift,
+			puff.pos.y + puff.dir.y * drift,
+			10 + 14 * (0.5 + 0.5 * wobble))
+
+		local a = (0.30 + 0.10 * wobble) * fade
+
+		drawPuff(pos, size * 1.9, size * 0.85, alpha(Color(46, 150, 60), a * 0.9), "smoke")
+		drawPuff(pos + Vector(0, 0, size * 0.22), size * 1.3, size * 0.75,
+			alpha(Color(88, 210, 96), a), "smoke")
+		drawPuff(pos + Vector(0, 0, size * 0.42), size * 0.7, size * 0.5,
+			alpha(Color(150, 255, 150), a * 0.55), "smoke")
+	end
+
 	local function drawFieldFX(field, now)
 		if now < field.start then return true end
 
 		local t = now - field.start
 		if t > field.duration then return false end
 
-		local shell = field.shell
+		-- Fade in quickly, fade out over the last 1.5 s
 		local fade = 1
-		if t > field.duration - 2 then fade = (field.duration - t) / 2 end
+		if t < 0.5 then fade = t / 0.5 end
+		if t > field.duration - 1.5 then fade = (field.duration - t) / 1.5 end
 		if fade < 0 then fade = 0 end
 
-		local isFire = shell.id == "napalm"
+		local isFire = field.shell.id == "napalm"
+
+		blendAlpha(true)
 
 		for i = 1, #field.puffs do
 			local puff = field.puffs[i]
-			local wobble = math.sin(now * 0.9 + puff.phase)
-
-			-- Clouds drift and swell, fire stays put and flickers
-			local pos = puff.pos
-			if isFire then
-				pos = pos + Vector(0, 0, 10 + 26 * (0.5 + 0.5 * wobble))
-			else
-				pos = pos + puff.dir * (6 + t * 7) + Vector(0, 0, 24 + 20 * wobble)
-			end
-
-			local size = puff.size * (isFire and (0.8 + 0.45 * wobble) or (1 + t * 0.12))
+			local grow = 1 + math.min(t, 6) * 0.10
 
 			if isFire then
-				drawBlob(pos, size * 1.5, Color(255, 90, 30), 0.30 * fade)
-				drawBlob(pos, size, Color(255, 160, 60), 0.42 * fade, true)
-				drawBlob(pos + Vector(0, 0, 40), size * 0.5, Color(255, 230, 150), 0.35 * fade, true)
+				fireTongue(puff.pos, puff.size * grow, puff.phase, now, fade)
 			else
-				drawBlob(pos, size * 1.7, Color(90, 220, 120), 0.16 * fade)
-				drawBlob(pos, size, shell.fireball, 0.22 * fade)
+				gasCloud(puff, puff.size * grow, puff.phase, now, t, fade)
 			end
 		end
 
+		-- Green haze lying flat over the whole area
+		if not isFire then
+			local center = field.pos + Vector(0, 0, 22)
+			drawPuff(center, field.radius * 2.1, field.radius * 0.55,
+				alpha(Color(60, 170, 70), 0.10 * fade), "smoke")
+		end
+
+		blendAlpha(false)
 		return true
 	end
 
@@ -473,17 +553,15 @@ if CLIENT then
 		local now = timer.curtime()
 
 		pcall(function()
-			additive(true)
-
 			for i = #beams, 1, -1 do
+				blendAdditive(true)
 				if not drawBeamFX(beams[i], now) then table.remove(beams, i) end
 			end
+			blendAdditive(false)
 
 			for i = #fields, 1, -1 do
 				if not drawFieldFX(fields[i], now) then table.remove(fields, i) end
 			end
-
-			additive(false)
 		end)
 	end)
 
